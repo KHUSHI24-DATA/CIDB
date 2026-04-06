@@ -1,0 +1,22 @@
+[
+  {
+    "id": "sql_system_total",
+    "question": "What is the total raw_cost per system_code across all projects?",
+    "expected_tools": ["run_readonly_sql"]
+  },
+  {
+    "id": "sql_project_filter",
+    "question": "List project names and gfa_m2 for projects in Mauritius.",
+    "expected_tools": ["run_readonly_sql"]
+  },
+  {
+    "id": "vector_similar",
+    "question": "Find BOQ lines similar to: copper pipe DN25 installed in ceiling void.",
+    "expected_tools": ["vector_search"]
+  },
+  {
+    "id": "hybrid",
+    "question": "Among priced lines in projects with building_type office, which items mention chilled water?",
+    "expected_tools": ["run_readonly_sql", "vector_search"]
+  }
+]

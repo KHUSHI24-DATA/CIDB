@@ -1,0 +1,37 @@
+:root {
+  --bg: #0d0f12;
+  --surface: #161a21;
+  --surface2: #1e242e;
+  --border: #2a3341;
+  --text: #e8eaed;
+  --muted: #9aa3af;
+  --accent: #3b82f6;
+  --accent-dim: #2563eb;
+  --user-bubble: #1e3a5f;
+  --assistant-bubble: #1a1f28;
+  --citation: #22c55e;
+  --danger: #f87171;
+  font-family: "DM Sans", system-ui, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  line-height: 1.5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+code,
+.mono {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.88em;
+}

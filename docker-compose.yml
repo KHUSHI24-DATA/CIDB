@@ -1,0 +1,104 @@
+# CIDB — PostgreSQL (pgvector) + one-shot data load
+#
+# From f:\CIDB:
+#   docker compose up --build
+#
+# Starts Postgres, then runs migrations + sync_all (embeddings if OPENAI_API_KEY is set).
+# Compose reads .env in this folder for substitution (ports, etc.). The `rag` service also
+# uses env_file so OPENAI_API_KEY is injected into the container even when shell substitution fails.
+#
+# Database on host: localhost:<CIDB_DB_PORT> (default 5433) — avoids clash with local Postgres on 5432
+# Override: set CIDB_DB_PORT=5432 in .env if that port is free
+#
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: cidb-db
+    environment:
+      POSTGRES_USER: cidb
+      POSTGRES_PASSWORD: cidb
+      POSTGRES_DB: cidb
+    ports:
+      - "${CIDB_DB_PORT:-5433}:5432"
+    volumes:
+      - cidb_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cidb -d cidb"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  cidb:
+    build: .
+    container_name: cidb-app
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside Docker network, always use service name `db`
+      DATABASE_URL: postgresql://cidb:cidb@db:5432/cidb
+      DB_HOST: db
+    volumes:
+      # Refresh BOQ Excel without rebuilding the image
+      - ./Data:/app/Data:ro
+    # Extra args go to sync_all.py (e.g. --skip-embed / --embed-limit 2000)
+    command: []
+
+  # Web UI for Postgres: http://localhost:8080 — System: PostgreSQL, Server: db, User/Password/DB: cidb
+  adminer:
+    image: adminer:4
+    container_name: cidb-adminer
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${ADMINER_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  # pgAdmin 4 (browser): Docker pulls image — http://localhost:5050
+  # Login: PGADMIN_EMAIL / PGADMIN_PASSWORD (defaults below). Then Register > Server: host db, port 5432, user cidb.
+  pgadmin:
+    image: dpage/pgadmin4:8.14
+    container_name: cidb-pgadmin
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-cidb@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-cidb}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - cidb_pgadmin:/var/lib/pgadmin
+    restart: unless-stopped
+
+  # RAG chat UI + API: http://localhost:8000 (needs OPENAI_API_KEY + boq_line_embeddings)
+  rag:
+    build:
+      context: .
+      dockerfile: rag/Dockerfile
+    container_name: cidb-rag
+    ports:
+      - "${RAG_PORT:-8000}:8000"
+    # Load OPENAI_* and RAG_* from .env inside the container. Do not set OPENAI_API_KEY
+    # in `environment` with ${OPENAI_API_KEY:-} — an empty substitute overrides env_file.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://cidb:cidb@db:5432/cidb
+      STATIC_DIR: /app/static
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  cidb_pgdata:
+  cidb_pgadmin:

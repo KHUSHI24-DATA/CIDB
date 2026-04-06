@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+__pycache__
+*.pyc
+*.pyo
+.venv
+venv
+*.md
+.cursor
+terminals
+assets
