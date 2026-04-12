@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from app.sql_first_chat import _extract_search_tokens, _keyword_fallback_select_sql
+from app.sql_first_chat import (
+    _dimension_led_fallback_sql,
+    _extract_search_tokens,
+    _keyword_fallback_select_sql,
+    _primary_dimension_sql_clause,
+)
 from app.sql_safe import validate_and_cap_sql
 
 
@@ -47,6 +52,21 @@ class TestSqlFirstFallback(unittest.TestCase):
         self.assertIn("300", sql or "")
         ok, err, _ = validate_and_cap_sql(sql or "")
         self.assertTrue(ok, err)
+
+    def test_primary_dimension_clause_includes_unicode_multiply(self) -> None:
+        blob = "lower(coalesce(bl.description, ''))"
+        cl = _primary_dimension_sql_clause("return air grille 600 × 600 mm", blob)
+        self.assertIsNotNone(cl)
+        self.assertIn("\u00d7", cl or "")
+
+    def test_dimension_led_fallback_validates(self) -> None:
+        sql = _dimension_led_fallback_sql(
+            "What is the quantity of return air grille (600 × 600 mm)?"
+        )
+        self.assertIsNotNone(sql)
+        ok, err, _ = validate_and_cap_sql(sql or "")
+        self.assertTrue(ok, err)
+        self.assertIn("grille", (sql or "").lower())
 
 
 if __name__ == "__main__":

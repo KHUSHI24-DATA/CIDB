@@ -9,8 +9,15 @@ from typing import Any
 
 from openai import OpenAI
 
+from app.boq_line_snapshot import exact_numeric_snapshot_for_ids
 from app.config import Settings, get_settings
-from app.retrieval import build_context_blocks, embed_query, renumber_chunks, search_similar
+from app.retrieval import (
+    build_context_blocks,
+    embed_query,
+    renumber_chunks,
+    rerank_chunks_by_primary_dimension,
+    search_similar,
+)
 from app.routing_meta import compute_routing_from_trace
 from app.sql_first_chat import run_sql_first_pipeline
 
@@ -27,6 +34,8 @@ Rules:
 - **VECTOR_CONTEXT**: use for scope wording, inclusions, similar equipment, or when SQL **row_count** is 0 (state SQL found no rows; vectors are **similar candidates**, not guaranteed matches). Cite **[n]** when you use a vector line.
 - **Quantity vs rate**: **quantity** is the **Qty** field (e.g. metres, nr). **unit_rate** is price per unit. Do **not** say an item is “priced at 24 metres” — say **quantity is 24** (with **unit** m) if that is what the row shows.
 - **Shape / type keywords**: if the user asks for **circular** (or **rectangular**, **GMS**, a **size**), only cite vector lines that **match those words** in the description. If all top hits are **rectangular** but the user asked **circular**, say there is **no circular match** in the retrieved lines; do not pass off rectangular items as answering a circular query.
+- **WxH dimensions** (e.g. 600×600, 200 x 100): only treat a VECTOR_CONTEXT block as answering that size if the **Description** line contains that **same** WxH (spacing / × may differ). If the user asked **200×100** but no line contains **200** and **100** as that pair, say **no line at that size** was retrieved; you may cite **other sizes** only as **not** matching the asked dimensions, with their **[n]** and **exact quantities from EXACT_VECTOR_LINE_VALUES**.
+- **EXACT_VECTOR_LINE_VALUES** (when present): **authoritative** for **quantity**, **unit**, **unit_rate**, **amount**, **ref_code**, **project**, **file** for each **boq_line_id**. Copy numbers **verbatim** from this block when you cite **[n]** — never guess or round. If VECTOR_CONTEXT and EXACT_VECTOR_LINE_VALUES disagree on a number, **trust EXACT_VECTOR_LINE_VALUES**.
 - **One best line for “the” quantity**: if several lines share the same description and size, prefer **one** row (highest vector rank **[1]**) or state that **multiple BOQ lines** exist with different refs/projects and list them briefly with **[n]**.
 - **Provenance**: when JSON has **source_file**, **sheet_name**, **excel_row**, state them for SQL-backed facts so the user can open the workbook.
 - If **DB_RESULT_JSON** shows an **SQL error** or empty rows but vectors are used, say clearly that **structured SQL did not return data** and the answer is **from similarity search only**.
@@ -52,9 +61,12 @@ def run_hybrid_rag_chat(
     emb, emb_u = embed_query(msg, client, settings)
     emb_pt = int(emb_u.get("prompt", 0) or 0)
     emb_tot = int(emb_u.get("total", 0) or emb_pt)
-    raw_chunks = search_similar(emb, settings.rag_top_k, candidate_boq_line_ids=None)
-    numbered = renumber_chunks(raw_chunks, 1)
+    prefetch_k = min(max(settings.rag_top_k * 3, settings.rag_top_k), 48)
+    raw_chunks = search_similar(emb, prefetch_k, candidate_boq_line_ids=None)
+    reranked = rerank_chunks_by_primary_dimension(raw_chunks, msg)
+    numbered = renumber_chunks(reranked[: settings.rag_top_k], 1)
     vec_text = build_context_blocks(numbered, start_index=1)
+    exact_vec = exact_numeric_snapshot_for_ids([c.boq_line_id for c in numbered])
 
     trace.append(
         {
@@ -72,9 +84,15 @@ def run_hybrid_rag_chat(
         else "(no vector matches; BOQ embeddings may be empty or unrelated.)"
     )
 
+    exact_section = (
+        f"EXACT_VECTOR_LINE_VALUES (trust these numbers for cited lines):\n{exact_vec}\n\n"
+        if exact_vec.strip()
+        else ""
+    )
     user_block = (
         f"QUESTION:\n{msg}\n\n"
         f"DB_RESULT_JSON:\n{pipe['payload']}\n\n"
+        f"{exact_section}"
         f"VECTOR_CONTEXT:\n{vec_section}\n\n"
         "Answer in plain language."
     )
@@ -83,6 +101,7 @@ def run_hybrid_rag_chat(
         user_block = (
             f"QUESTION:\n{msg}\n\n"
             f"DB_RESULT_JSON: (SQL failed — {pipe.get('exec_err') or pipe.get('reply_hint')})\n\n"
+            f"{exact_section}"
             f"VECTOR_CONTEXT:\n{vec_section}\n\n"
             "Answer using vector context where possible; state that structured SQL could not run."
         )

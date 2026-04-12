@@ -31,6 +31,12 @@ class CitationModel(BaseModel):
     excel_row: int | None = None
     ref_code: str | None = None
     inferred_section_code: str | None = None
+    hierarchy_level: str | None = Field(
+        default=None,
+        description="Effective Prodesign enum (section|preambles|…); inferred from ref depth when unset.",
+    )
+    ref_depth: int | None = None
+    ref_level_label: str | None = None
     similarity: float
     excerpt: str
 

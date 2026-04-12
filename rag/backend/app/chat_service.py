@@ -10,11 +10,21 @@ from psycopg.types.json import Json
 
 from app.agent.graph import run_agent_chat
 from app.chat_routing import should_prefer_sql_first
+from app.prodesign_ref import citation_hierarchy_fields
 from app.config import get_settings
 from app.db import get_conn
 from app.hybrid_rag_chat import run_hybrid_rag_chat
 from app.retrieval import RetrievedChunk
 from app.sql_first_chat import run_sql_first_chat
+
+
+def _coerce_ref_depth(v: Any) -> int | None:
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_citation_indices(text: str, max_n: int) -> set[int]:
@@ -37,6 +47,7 @@ def _hybrid_citations(
     out: list[dict[str, Any]] = []
     for c in chunks:
         desc = (c.description or "")[:280] + ("…" if c.description and len(c.description) > 280 else "")
+        h = citation_hierarchy_fields(c.hierarchy_level, c.ref_code, ref_depth=c.ref_depth)
         out.append(
             {
                 "index": len(out) + 1,
@@ -49,6 +60,7 @@ def _hybrid_citations(
                 "inferred_section_code": c.inferred_section_code,
                 "similarity": round(c.similarity, 4),
                 "excerpt": desc,
+                **h,
             }
         )
     for sr in sql_source_rows:
@@ -63,6 +75,11 @@ def _hybrid_citations(
             loc.append(f"row {sr.get('excel_row')}")
         if loc:
             excerpt = f"[{', '.join(loc)}] {excerpt}".strip()
+        h = citation_hierarchy_fields(
+            sr.get("hierarchy_level"),
+            sr.get("ref_code"),
+            ref_depth=_coerce_ref_depth(sr.get("ref_depth")),
+        )
         out.append(
             {
                 "index": len(out) + 1,
@@ -75,6 +92,7 @@ def _hybrid_citations(
                 "inferred_section_code": sr.get("inferred_section_code"),
                 "similarity": 1.0,
                 "excerpt": excerpt,
+                **h,
             }
         )
     return out
@@ -140,6 +158,11 @@ def run_rag_chat(
                 loc.append(f"row {sr.get('excel_row')}")
             if loc:
                 excerpt = f"[{', '.join(loc)}] {excerpt}".strip()
+            h = citation_hierarchy_fields(
+                sr.get("hierarchy_level"),
+                sr.get("ref_code"),
+                ref_depth=_coerce_ref_depth(sr.get("ref_depth")),
+            )
             citations_out.append(
                 {
                     "index": len(citations_out) + 1,
@@ -152,6 +175,7 @@ def run_rag_chat(
                     "inferred_section_code": sr.get("inferred_section_code"),
                     "similarity": 1.0,
                     "excerpt": excerpt,
+                    **h,
                 }
             )
     else:
@@ -165,6 +189,7 @@ def run_rag_chat(
             excerpt = (c.description or "")[:280] + (
                 "…" if c.description and len(c.description) > 280 else ""
             )
+            h = citation_hierarchy_fields(c.hierarchy_level, c.ref_code, ref_depth=c.ref_depth)
             citations_out.append(
                 {
                     "index": idx,
@@ -177,6 +202,7 @@ def run_rag_chat(
                     "inferred_section_code": c.inferred_section_code,
                     "similarity": round(c.similarity, 4),
                     "excerpt": excerpt,
+                    **h,
                 }
             )
 

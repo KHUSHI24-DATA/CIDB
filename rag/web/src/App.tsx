@@ -13,6 +13,10 @@ type Citation = {
   excel_row?: number | null;
   ref_code: string | null;
   inferred_section_code: string | null;
+  /** Prodesign enum (section, measured_item, …); may be inferred from ref depth. */
+  hierarchy_level?: string | null;
+  ref_depth?: number | null;
+  ref_level_label?: string | null;
   similarity: number;
   excerpt: string;
 };
@@ -277,8 +281,15 @@ export default function App() {
                             </>
                           )}
                           {" "}
-                          · ref <span className="mono">{c.ref_code || "—"}</span> · boq_line_id{" "}
-                          <span className="mono">{c.boq_line_id}</span>
+                          · ref <span className="mono">{c.ref_code || "—"}</span>
+                          {c.ref_level_label && (
+                            <>
+                              {" "}
+                              · <span className="prodesign-level">{c.ref_level_label}</span>
+                            </>
+                          )}
+                          {" "}
+                          · boq_line_id <span className="mono">{c.boq_line_id}</span>
                           {c.inferred_section_code && (
                             <> · section {c.inferred_section_code}</>
                           )}

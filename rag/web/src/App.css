@@ -248,6 +248,11 @@
   font-weight: 700;
 }
 
+.prodesign-level {
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
 .sim {
   color: var(--muted);
   font-size: 0.78rem;

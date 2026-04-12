@@ -10,6 +10,7 @@ from langgraph.prebuilt import create_react_agent
 from openai import OpenAI
 
 from app.boq_description_query import run_boq_description_query
+from app.boq_line_snapshot import exact_numeric_snapshot_for_ids
 from app.prodesign_catalog import lookup_catalog
 from app.config import Settings, get_settings
 from app.db import get_conn
@@ -153,54 +154,6 @@ def _wrap_user_message(user_message: str) -> str:
         "(4) Natural-language answer — numbers from tools, not guessed.]\n\n"
     )
     return hint + user_message.strip()
-
-
-def _exact_numeric_snapshot(boq_line_ids: list[int]) -> str:
-    """Pull unit_rate, amount, quantity from DB for retrieved line ids (verbatim source for numbers)."""
-    if not boq_line_ids:
-        return ""
-    ids_list: list[int] = []
-    for x in boq_line_ids:
-        if x is None:
-            continue
-        try:
-            ids_list.append(int(x))
-        except (TypeError, ValueError):
-            continue
-    ids = list(dict.fromkeys(ids_list))[:48]
-    if not ids:
-        return ""
-    placeholders = ",".join(["%s"] * len(ids))
-    id_order = {bid: i for i, bid in enumerate(ids)}
-    lines_out: list[str] = []
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"""
-                SELECT bl.boq_line_id, bl.ref_code,
-                       bl.unit_rate::text AS unit_rate,
-                       bl.amount::text AS amount,
-                       bl.quantity::text AS quantity,
-                       bl.unit,
-                       LEFT(COALESCE(bl.description, ''), 220) AS description_excerpt,
-                       p.project_name,
-                       sd.file_name
-                FROM boq_lines bl
-                JOIN projects p ON p.project_id = bl.project_id
-                JOIN source_documents sd ON sd.source_document_id = bl.source_document_id
-                WHERE bl.boq_line_id IN ({placeholders}) AND bl.is_priced_line
-                """,
-                tuple(ids),
-            )
-            rows = list(cur.fetchall())
-    rows.sort(key=lambda r: id_order.get(int(r["boq_line_id"]), 9999))
-    for r in rows:
-        lines_out.append(
-            f"boq_line_id={r['boq_line_id']} | unit_rate={r['unit_rate']} | amount={r['amount']} | "
-            f"quantity={r['quantity']} | unit={r['unit']} | ref={r['ref_code']} | "
-            f"project={r['project_name']} | file={r['file_name']} | desc={r['description_excerpt']}"
-        )
-    return "\n".join(lines_out)
 
 
 def build_agent(
@@ -360,7 +313,7 @@ def build_agent(
             return "(no vector matches; ensure boq_line_embeddings are populated for priced lines)"
         out = "CONTEXT (cite as [n]):\n" + text
         snap_ids = [c.boq_line_id for c in numbered]
-        exact = _exact_numeric_snapshot(snap_ids)
+        exact = exact_numeric_snapshot_for_ids(snap_ids)
         if exact:
             out += (
                 "\n\nEXACT_NUMERIC_COLUMNS_FROM_DB (verbatim from PostgreSQL boq_lines; "
@@ -450,7 +403,7 @@ def run_agent_chat(
             numbered = renumber_chunks(raw, 1)
             acc_chunks.extend(numbered)
             ctx = build_context_blocks(numbered, start_index=1)
-            exact_fb = _exact_numeric_snapshot([c.boq_line_id for c in numbered])
+            exact_fb = exact_numeric_snapshot_for_ids([c.boq_line_id for c in numbered])
             trace.append(
                 {
                     "tool": "vector_search",

@@ -19,6 +19,7 @@ from openai import OpenAI
 from app.config import Settings, get_settings
 from app.db import get_conn
 from app.routing_meta import compute_routing_from_trace
+from app.prodesign_ref import citation_hierarchy_fields
 from app.schema_digest import get_query_schema_for_sql_first
 from app.sql_safe import execute_readonly_query, format_query_result, validate_and_cap_sql
 
@@ -81,7 +82,12 @@ def enrich_boq_sources(
         cur.execute(
             """
             SELECT bl.boq_line_id, p.project_name, sd.file_name AS source_file, bl.sheet_name,
-                   bl.excel_row, bl.ref_code, bl.description, bl.inferred_section_code
+                   bl.excel_row, bl.ref_code, bl.description, bl.inferred_section_code,
+                   bl.hierarchy_level,
+                   CASE
+                       WHEN bl.ref_code IS NULL OR trim(bl.ref_code) = '' THEN NULL::integer
+                       ELSE array_length(string_to_array(trim(bl.ref_code), '.'), 1)
+                   END AS ref_depth
             FROM boq_lines bl
             JOIN projects p ON p.project_id = bl.project_id
             JOIN source_documents sd ON sd.source_document_id = bl.source_document_id
@@ -94,6 +100,13 @@ def enrich_boq_sources(
     by_id: dict[int, dict[str, Any]] = {}
     for rec in fetched:
         bid = int(rec["boq_line_id"])
+        rd = rec.get("ref_depth")
+        depth_i = int(rd) if rd is not None else None
+        hier = citation_hierarchy_fields(
+            rec.get("hierarchy_level"),
+            rec.get("ref_code"),
+            ref_depth=depth_i,
+        )
         by_id[bid] = {
             "boq_line_id": bid,
             "project_name": rec.get("project_name"),
@@ -103,6 +116,7 @@ def enrich_boq_sources(
             "ref_code": rec.get("ref_code"),
             "description": rec.get("description"),
             "inferred_section_code": rec.get("inferred_section_code"),
+            **hier,
         }
 
     cite: list[dict[str, Any]] = []
@@ -121,6 +135,9 @@ def enrich_boq_sources(
             rd.setdefault("source_file", s.get("source_file"))
             rd.setdefault("sheet_name", s.get("sheet_name"))
             rd.setdefault("excel_row", s.get("excel_row"))
+            rd.setdefault("hierarchy_level", s.get("hierarchy_level"))
+            rd.setdefault("ref_depth", s.get("ref_depth"))
+            rd.setdefault("ref_level_label", s.get("ref_level_label"))
         llm_rows.append(rd)
 
     return cite, llm_rows
@@ -177,14 +194,62 @@ def _extract_search_tokens(question: str) -> list[str]:
 
 
 def _primary_dimension_sql_clause(question: str, blob_sql: str) -> str | None:
-    """Require description to match WxH (425x300, 600 x 600, etc.) to avoid wrong sizes."""
+    """Require description to match WxH (425x300, 600 x 600, 600×600 in Excel, etc.)."""
     qn = _normalize_question_for_sql(question).lower()
     m = re.search(r"\b(\d{2,4})\s*x\s*(\d{2,4})\b", qn)
     if not m:
         return None
     a, b = m.group(1), m.group(2)
     ea, eb = a.replace("'", "''"), b.replace("'", "''")
-    return f"({blob_sql} LIKE '%{ea} x {eb}%' OR {blob_sql} LIKE '%{ea}x{eb}%')"
+    times = "\u00d7"
+    # lower(blob) still matches × in literals; cover spaced/unspaced × and ascii x
+    return (
+        f"({blob_sql} LIKE '%{ea} x {eb}%' OR {blob_sql} LIKE '%{ea}x{eb}%' "
+        f"OR {blob_sql} LIKE '%{ea}{times}{eb}%' OR {blob_sql} LIKE '%{ea} {times} {eb}%')"
+    )
+
+
+def _dimension_led_fallback_sql(question: str) -> str | None:
+    """
+    When the LLM SQL fails or returns nothing: priced lines matching primary WxH
+    (and optional product hints) — avoids parse errors leaving hybrid with no SQL rows.
+    """
+    qn = _normalize_question_for_sql(question).lower()
+    blob = "lower(coalesce(bl.description, '') || ' ' || coalesce(bl.wbs_cgd_heading, ''))"
+    dim_clause = _primary_dimension_sql_clause(question, blob)
+    if not dim_clause:
+        return None
+    product_clauses: list[str] = []
+    for word in (
+        "grille",
+        "diffuser",
+        "linear",
+        "return",
+        "exhaust",
+        "supply",
+        "plenum",
+        "damper",
+    ):
+        if word in qn:
+            w = word.replace("'", "''")
+            product_clauses.append(f"{blob} LIKE '%{w}%'")
+    if product_clauses:
+        wh = f"({dim_clause}) AND ({' OR '.join(product_clauses)})"
+    else:
+        wh = dim_clause
+    sql = f"""
+SELECT bl.boq_line_id, bl.ref_code, bl.unit_rate, bl.quantity, bl.unit,
+       bl.description, bl.wbs_cgd_heading, bl.inferred_section_code, bl.is_priced_line,
+       p.project_name, sd.file_name AS source_file, bl.sheet_name, bl.excel_row
+FROM boq_lines bl
+JOIN projects p ON p.project_id = bl.project_id
+JOIN source_documents sd ON sd.source_document_id = bl.source_document_id
+WHERE bl.is_priced_line AND ({wh})
+ORDER BY bl.boq_line_id
+LIMIT 80
+""".strip()
+    ok, err, _ = validate_and_cap_sql(sql)
+    return sql if ok else None
 
 
 def _keyword_fallback_select_sql(
@@ -271,6 +336,10 @@ CRITICAL — unit for a named material (e.g. insulating mats):
 - SELECT unit, description, ref_code FROM boq_lines WHERE is_priced_line
   AND description ILIKE '%insulat%' AND description ILIKE '%mat%' LIMIT 30.
   Answer with the **unit** column from the row that best matches the product name; do not guess m vs m².
+
+CRITICAL — grilles, diffusers, ducts with **WxH sizes** (e.g. 600×600, 200 x 100 mm):
+- AND a **size filter** on **description** / **wbs_cgd_heading**: at minimum `ILIKE '%WxH%'` and `ILIKE '%WxH%'` with **spaces** and **without** (e.g. `%600 x 600%` OR `%600x600%`). Workbooks may use a Unicode multiply sign between digits — add `OR ILIKE` with that same pair of numbers and × if you output it as a single character in the literal.
+- For **“quantity of … (size)”**: return **per-line** `quantity`, `unit`, `ref_code`, `description` (and joins for file/sheet/row). Use **`SUM(quantity)`** only when the user explicitly wants **one number across all projects/lines**.
 
 PRODESIGN STANDARD IN CIDB (structural vs commercial — do not confuse):
 - **Structural rows**: Section, Preambles, Location, System, CGD — context only; **not** primary rate benchmarks. Use **hierarchy_level**, **is_structural_row**, **ref_depth**, **parent_ref**, **section_ref**, **location_ref**, **system_ref**, **cgd_ref** when the user asks about hierarchy, scope, or “what level is this?”. Do **not** SUM **amount** across structural-only rows unless explicitly asked for non-priced headings.
@@ -474,6 +543,16 @@ def run_sql_first_pipeline(
 
     def _try_keyword_fallback(*, after_error: bool) -> None:
         nonlocal sql, cols, rows, err
+        dim_sql = _dimension_led_fallback_sql(qnorm)
+        if dim_sql:
+            with get_conn() as conn:
+                cols_d, rows_d, err_d = execute_readonly_query(conn, dim_sql)
+            if not err_d and rows_d:
+                sql, cols, rows, err = dim_sql, cols_d, rows_d, None
+                trace_notes.append(
+                    "dimension_led_fallback_after_sql_error" if after_error else "dimension_led_fallback"
+                )
+                return
         for priced_only in (True, False):
             for mode in ("and", "or"):
                 fb_sql = _keyword_fallback_select_sql(

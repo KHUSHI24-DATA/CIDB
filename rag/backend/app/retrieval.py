@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,6 +8,7 @@ from openai import OpenAI
 
 from app.config import Settings, get_settings
 from app.db import get_conn
+from app.prodesign_ref import ref_level_label
 
 
 @dataclass
@@ -26,6 +28,47 @@ class RetrievedChunk:
     hierarchy_level: str | None = None
     ref_depth: int | None = None
     parent_ref: str | None = None
+
+
+def parse_primary_wxh_mm(question: str) -> tuple[str, str] | None:
+    """First WxH in the question (mm-style 2–4 digit legs), after normalizing ×."""
+    s = (
+        (question or "")
+        .replace("\u00d7", " x ")
+        .replace("\u2715", " x ")
+        .replace("\u2716", " x ")
+    )
+    s = re.sub(r"\s+", " ", s.lower())
+    m = re.search(r"\b(\d{2,4})\s*x\s*(\d{2,4})\b", s)
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def description_matches_wxh(description: str | None, a: str, b: str) -> bool:
+    """True if description contains WxH or HxW with optional spaces / ×."""
+    if not description:
+        return False
+    t = description.lower().replace("\u00d7", "x")
+    t = re.sub(r"\s+", "", t)
+    return f"{a}x{b}" in t or f"{b}x{a}" in t
+
+
+def rerank_chunks_by_primary_dimension(
+    chunks: list[RetrievedChunk],
+    question: str,
+) -> list[RetrievedChunk]:
+    """Prefer lines whose description contains the question's primary WxH (reduces wrong-size hits)."""
+    dim = parse_primary_wxh_mm(question)
+    if not dim or not chunks:
+        return chunks
+    a, b = dim
+    scored: list[tuple[int, float, RetrievedChunk]] = []
+    for c in chunks:
+        match = description_matches_wxh(c.description, a, b)
+        scored.append((0 if match else 1, -float(c.similarity or 0.0), c))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [t[2] for t in scored]
 
 
 def _vector_literal(vec: list[float]) -> str:
@@ -115,15 +158,17 @@ def build_context_blocks(chunks: list[RetrievedChunk], *, start_index: int = 1) 
     parts = []
     for j, c in enumerate(chunks):
         idx = start_index + j
-        hier = " | ".join(
-            x
-            for x in (
-                f"level={c.hierarchy_level}" if c.hierarchy_level else "",
-                f"ref_depth={c.ref_depth}" if c.ref_depth is not None else "",
-                f"parent={c.parent_ref}" if c.parent_ref else "",
-            )
-            if x
-        )
+        label = ref_level_label(c.hierarchy_level, c.ref_code, ref_depth=c.ref_depth)
+        hier_parts: list[str] = []
+        if label:
+            hier_parts.append(f"Prodesign level: {label}")
+        elif c.hierarchy_level:
+            hier_parts.append(f"level={c.hierarchy_level}")
+        if c.ref_depth is not None:
+            hier_parts.append(f"ref_depth={c.ref_depth}")
+        if c.parent_ref:
+            hier_parts.append(f"parent={c.parent_ref}")
+        hier = " | ".join(hier_parts)
         head = (
             f"[{idx}] Project: {c.project_name or '—'} | "
             f"File: {c.source_file or '—'} | Ref: {c.ref_code or '—'} | "
